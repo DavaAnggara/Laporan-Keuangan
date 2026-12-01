@@ -1,7 +1,7 @@
 {
-  "name": "Laporan-Keuangan",
+  "name": "Dava",
   "short_name": "Laporan Keuangan",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
   "icons": [
     {
