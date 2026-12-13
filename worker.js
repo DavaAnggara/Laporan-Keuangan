@@ -1,0 +1,136 @@
+// Bot Telegram Dava v4 — Cloudflare Worker. Menulis langsung ke Firebase Dava, aplikasi tidak perlu dibuka.
+// Secret: BOT_TOKEN, TG_SECRET, API_KEY, ALLOWED_CHAT_ID, FIREBASE_API_KEY, FIREBASE_PROJECT_ID, FIREBASE_EMAIL, FIREBASE_PASSWORD
+// KV "DAVA" opsional: dipakai sebagai cadangan kalau Firebase gagal (aplikasi mengambilnya saat dibuka).
+const CORS={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'Authorization,Content-Type','Access-Control-Allow-Methods':'GET,POST,OPTIONS'};
+const J=(o,s=200)=>new Response(JSON.stringify(o),{status:s,headers:{...CORS,'Content-Type':'application/json'}});
+const tg=(env,m,b)=>fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${m}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).catch(()=>0);
+const rp=n=>'Rp'+n.toLocaleString('id-ID');
+const DEF={i:['Gaji','Usaha','Bonus','Lainnya'],o:['Makanan','Transportasi','Belanja','Tagihan','Kesehatan','Hiburan','Lainnya']};
+const wib=ts=>new Date(ts*1000).toLocaleDateString('en-CA',{timeZone:'Asia/Jakarta'});
+const catsOf=(cfg,t)=>(t==='i'?cfg.income:cfg.expense)||DEF[t];
+function warnText(cat,limit,spent,fmt){const pct=spent/limit*100,left=limit-spent,sisa=Math.max(0,Math.round(100-pct)),pick=a=>a[(Math.floor(spent/1000)+cat.length)%a.length];
+ if(pct<50)return '';
+ if(pct<80)return pick([`Udah kepake ${Math.round(pct)}% anggaran ${cat}. Sisa ${fmt(left)} buat sisa bulan ini, atur pelan-pelan ya.`,`Anggaran ${cat} tinggal ${fmt(left)}. Baru separuh jalan, jangan sampai kebablasan.`]);
+ if(pct<90)return pick([`Anggaran ${cat} tinggal ${sisa}% (${fmt(left)}). Dompet udah kasih kode, jangan pura-pura nggak lihat.`,`Sisa ${sisa}% lagi buat ${cat}, tinggal ${fmt(left)}. Masih mau checkout?`]);
+ if(pct<100)return pick([`Awas, ${cat} tinggal ${sisa}% (${fmt(left)}). Satu transaksi lagi bisa jebol.`,`Anggaran ${cat} sisa ${sisa}% doang, ${fmt(left)}. Ini fase puasa belanja ya.`]);
+ if(left===0)return `Anggaran ${cat} pas habis. Sisa bulan ini jangan nambah di kategori ini ya.`;
+ return `Anggaran ${cat} udah lewat ${fmt(-left)} dari batas. Stop dulu ya, ini udah kebablasan.`}
+// ---- Firebase (REST) ----
+const fbOn=env=>!!(env.FIREBASE_API_KEY&&env.FIREBASE_PROJECT_ID&&env.FIREBASE_EMAIL&&env.FIREBASE_PASSWORD);
+let fbTok=null;
+async function fbAuth(env){
+  if(fbTok&&Date.now()<fbTok.exp)return fbTok;
+  const r=await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${env.FIREBASE_API_KEY}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:env.FIREBASE_EMAIL,password:env.FIREBASE_PASSWORD,returnSecureToken:true})}).then(r=>r.json());
+  if(!r.idToken)throw Error('login Firebase gagal: '+(r.error?.message||'tidak diketahui'));
+  return fbTok={t:r.idToken,uid:r.localId,exp:Date.now()+50*60000};
+}
+async function fbFetch(env,qs,opt={}){
+  for(let i=0;i<2;i++){
+    const a=await fbAuth(env);
+    const r=await fetch(`https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents/dava/${a.uid}${qs}`,{...opt,headers:{Authorization:'Bearer '+a.t,'Content-Type':'application/json'}});
+    if(r.status===401&&!i){fbTok=null;continue}
+    if(!r.ok)throw Error('firestore '+r.status);
+    return r.json();
+  }
+}
+const fbRead=async env=>{const d=await fbFetch(env,'');return{data:JSON.parse(d.fields.json.stringValue),updateTime:d.updateTime}};
+const fbWrite=(env,data,ut)=>fbFetch(env,`?updateMask.fieldPaths=json&updateMask.fieldPaths=updatedAt&currentDocument.updateTime=${encodeURIComponent(ut)}`,{method:'PATCH',body:JSON.stringify({fields:{json:{stringValue:JSON.stringify(data)},updatedAt:{timestampValue:new Date().toISOString()}}})});
+// Daftar akun, kategori, dan sisa anggaran dihitung langsung dari data Dava.
+function cfgFrom(d){
+  const m=wib(Date.now()/1000).slice(0,7),bs=(d.budgets||[]).filter(b=>b.month===m);
+  const spent=c=>(d.transactions||[]).filter(t=>t.type==='Pengeluaran'&&t.category===c&&String(t.date).slice(0,7)===m).reduce((a,t)=>a+t.amount,0);
+  const names=bs.map(b=>b.category);
+  return{month:m,accounts:(d.accounts||[]).map(a=>({id:a.id,name:a.name})),
+    expense:names.length?[...new Set([...names,'Lainnya'])]:(d.categories?.expense||DEF.o),
+    income:d.categories?.income||DEF.i,
+    budgets:Object.fromEntries(bs.map(b=>[b.category,{limit:b.limit,spent:spent(b.category)}]))};
+}
+let cc=null,ct=0;
+const getCfg=async env=>{
+  if(cc&&Date.now()-ct<10000)return cc;
+  let c=null;
+  if(fbOn(env))try{c=cfgFrom((await fbRead(env)).data)}catch(e){}
+  if(!c&&env.DAVA)c=JSON.parse(await env.DAVA.get('config')||'{}');
+  ct=Date.now();return cc=c||{};
+};
+// Simpan transaksi: langsung ke Firebase (coba 3x), cadangan ke KV inbox.
+async function record(env,cfg,tx){
+  if(fbOn(env))for(let i=0;i<3;i++)try{
+    const{data,updateTime}=await fbRead(env),c=cfgFrom(data),b=c.budgets[tx.category];
+    data.transactions=data.transactions||[];
+    if(!data.transactions.some(t=>t.id===tx.id)){data.transactions.push(tx);await fbWrite(env,data,updateTime)}
+    cc=null;return{b,spent:b?.spent||0,month:c.month};
+  }catch(e){}
+  if(!env.DAVA)throw Error('gagal menyimpan');
+  const ib=((await env.DAVA.get('inbox','json'))||[]).filter(i=>i.id!==tx.id);
+  const b=cfg.budgets?.[tx.category],pend=ib.filter(i=>i.type==='Pengeluaran'&&i.category===tx.category&&String(i.date).slice(0,7)===cfg.month).reduce((a,i)=>a+i.amount,0);
+  ib.push(tx);await env.DAVA.put('inbox',JSON.stringify(ib));
+  return{b,spent:(b?.spent||0)+pend,month:cfg.month};
+}
+function parseAmount(s){
+  const m=s.toLowerCase().match(/^(\d+(?:[.,]\d+)*)(rb|ribu|k|jt|juta)?$/);if(!m)return 0;
+  if(!m[2])return Number(m[1].replace(/[.,]/g,''));
+  return Math.round(parseFloat(m[1].replace(',','.'))*(/jt|juta/.test(m[2])?1e6:1e3));
+}
+// Keadaan ada di callback_data & teks pesan: s=pilih akun, c=pilih kategori, p=kategori di aplikasi, g=ganti akun, x=batal
+const grid=(items,n,mk)=>{const kb=[];items.forEach((v,i)=>{if(i%n==0)kb.push([]);kb[kb.length-1].push(mk(v,i))});return kb};
+const accKb=(cfg,t,amt)=>({inline_keyboard:[...grid(cfg.accounts||[],2,(a,i)=>({text:'🏦 '+a.name,callback_data:`s|${t}|${amt}|${i}`})),[{text:'❌ Batal',callback_data:'x'}]]});
+const catKb=(cfg,t,amt,acc)=>({inline_keyboard:[...grid(catsOf(cfg,t),2,(c,i)=>({text:c,callback_data:`c|${t}|${amt}|${i}|${acc}`})),[{text:'📱 Pilih di aplikasi',callback_data:`p|${t}|${amt}|${acc}`}],[{text:'↩ Ganti akun',callback_data:`g|${t}|${amt}`},{text:'❌ Batal',callback_data:'x'}]]});
+const head=(t,amt,desc,cfg,acc)=>`${t==='i'?'💰 Masuk':'💸 Keluar'} ${rp(amt)} — ${desc}\n`+(acc==null?(t==='i'?'Masuk ke akun mana?':'Keluar dari akun mana?'):`🏦 Akun: ${(cfg.accounts||[])[acc]?.name||'-'}\nPilih kategori:`);
+
+async function onMessage(env,m){
+  const chat=m.chat.id,say=t=>tg(env,'sendMessage',{chat_id:chat,text:t});
+  if(String(chat)!==String(env.ALLOWED_CHAT_ID))return say(`Chat ID kamu: ${chat}\nIsi secret ALLOWED_CHAT_ID dengan angka ini.`);
+  const x=(m.text||'').trim().match(/^(masuk|keluar|in|out|\+|-)\s+(\S+)\s*(.*)$/i);
+  if(!x)return say('Contoh:\nkeluar 25rb makan siang\nmasuk 5jt gaji\nkeluar 30000 bensin @dana');
+  const t=/^(masuk|in|\+)$/i.test(x[1])?'i':'o',amt=parseAmount(x[2]);
+  if(!amt)return say('Nominal tidak terbaca. Contoh: 25000, 25.000, 25rb, 1,5jt');
+  const cfg=await getCfg(env),accs=cfg.accounts||[];let desc=x[3],acc=null;
+  const a=desc.match(/@(\S+)/);
+  if(a){const f=accs.findIndex(z=>z.name.toLowerCase().replace(/\s/g,'').includes(a[1].toLowerCase()));if(f>=0)acc=f;desc=desc.replace(a[0],'')}
+  if(acc==null&&accs.length<=1)acc=0;
+  desc=desc.trim()||(t==='i'?'Pemasukan':'Pengeluaran');
+  const note=accs.length?'':(fbOn(env)?'\n⚠️ Gagal membaca data Dava. Cek secret Firebase di Cloudflare.':'\n⚠️ Data akun & anggaran belum terhubung ke Dava. Lihat panduan.');
+  return tg(env,'sendMessage',{chat_id:chat,text:head(t,amt,desc,cfg,acc)+note,reply_markup:acc==null?accKb(cfg,t,amt):catKb(cfg,t,amt,acc)});
+}
+
+async function onCallback(env,q){
+  const msg=q.message,chat=msg.chat.id;if(String(chat)!==String(env.ALLOWED_CHAT_ID))return;
+  const d=q.data.split('|'),k=d[0];
+  const edit=(text,rm)=>tg(env,'editMessageText',{chat_id:chat,message_id:msg.message_id,text,reply_markup:rm||{inline_keyboard:[]}});
+  const ans=text=>tg(env,'answerCallbackQuery',{callback_query_id:q.id,text});
+  if(k==='x')return Promise.all([ans(),edit('❌ Dibatalkan')]);
+  const cfg=await getCfg(env),accs=cfg.accounts||[],t=d[1],amt=Number(d[2]);
+  const desc=msg.text.split('\n')[0].split(' — ').slice(1).join(' — ');
+  if(k==='s')return Promise.all([ans(),edit(head(t,amt,desc,cfg,Number(d[3])),catKb(cfg,t,amt,Number(d[3])))]);
+  if(k==='g')return Promise.all([ans(),edit(head(t,amt,desc,cfg,null),accKb(cfg,t,amt))]);
+  const acc=Number(k==='c'?d[4]:d[3]),needCat=k==='p',category=needCat?'':(catsOf(cfg,t)[Number(d[3])]||'Lainnya');
+  const tx={id:'tgm'+msg.message_id,type:t==='i'?'Pemasukan':'Pengeluaran',date:wib(msg.date),description:desc,category,amount:amt,accountId:accs[acc]?.id||'',toAccountId:null,notes:'via Telegram'};
+  if(needCat)tx.needCat=true;
+  const quick=ans('Menyimpan…');
+  let r;try{r=await record(env,cfg,tx)}catch(e){return Promise.all([quick,edit('⚠️ Gagal menyimpan. Coba kirim ulang pesannya.')])}
+  const warn=t==='o'&&!needCat&&r.b&&r.b.limit&&tx.date.slice(0,7)===r.month?warnText(category,r.b.limit,r.spent+amt,rp):'';
+  return Promise.all([quick,edit(`✅ Tercatat\n${tx.type} ${rp(amt)} — ${desc}\n🏦 ${accs[acc]?.name||'-'}\n🏷 ${needCat?'Pilih kategori di aplikasi':category}${warn?'\n\n⚠️ '+warn:''}`)]);
+}
+
+export default{async fetch(req,env,ctx){
+  const u=new URL(req.url);if(req.method==='OPTIONS')return new Response(null,{headers:CORS});
+  if(u.pathname==='/telegram'&&req.method==='POST'){
+    if(req.headers.get('X-Telegram-Bot-Api-Secret-Token')!==env.TG_SECRET)return new Response('no',{status:403});
+    const up=await req.json();
+    ctx.waitUntil(up.message?onMessage(env,up.message):up.callback_query?onCallback(env,up.callback_query):Promise.resolve());
+    return new Response('ok');
+  }
+  if(u.pathname==='/test'){   // buka: https://ALAMAT-WORKER/test?key=API_KEY
+    if(u.searchParams.get('key')!==env.API_KEY)return J({error:'unauthorized'},401);
+    if(!fbOn(env))return J({firebase:'belum diisi',alasan:'Secret FIREBASE_* belum lengkap'});
+    try{const c=cfgFrom((await fbRead(env)).data);return J({firebase:'ok',bulan:c.month,akun:c.accounts.map(a=>a.name),kategori_pengeluaran:c.expense,anggaran:Object.keys(c.budgets)})}
+    catch(e){return J({firebase:'gagal',alasan:String(e.message)})}
+  }
+  if(req.headers.get('Authorization')!=='Bearer '+env.API_KEY)return J({error:'unauthorized'},401);
+  if(!env.DAVA)return J({items:[]});
+  if(u.pathname==='/inbox')return J({items:(await env.DAVA.get('inbox','json'))||[]});
+  if(u.pathname==='/ack'){const{ids=[]}=await req.json(),ib=(await env.DAVA.get('inbox','json'))||[];await env.DAVA.put('inbox',JSON.stringify(ib.filter(t=>!ids.includes(t.id))));return J({ok:1})}
+  if(u.pathname==='/config'){await env.DAVA.put('config',await req.text());cc=null;return J({ok:1})}
+  return J({error:'not found'},404);
+}};
